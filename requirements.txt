@@ -1,0 +1,17 @@
+azure-ai-ml
+azure-ai-inference
+azure-identity
+azure-mgmt-cognitiveservices
+azure-search
+azure-search-documents
+BeautifulSoup4
+chardet
+flask
+msal
+Office365-REST-Python-Client
+openai
+python-dotenv
+PyMuPDF
+requests
+sentence_transformers
+tenacity
