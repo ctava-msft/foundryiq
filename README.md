@@ -1,209 +1,168 @@
-# Azure Agents Control Plane
+# Foundry IQ Next Best Action Agent
 
-The Azure Agents Control Plane governs the complete lifecycle of enterprise AI agents: analysis, design, development, testing, fine-tuning, and evaluation. It enables enterprise-grade AI agent development where Azure provides centralized governance, observability, identity, and compliance—regardless of agent execution location.
+This repository provisions the Azure infrastructure and ships the Python application for a **Next Best Action** agent built on **Azure AI Foundry** and **Foundry IQ**. The agent is exposed as a FastAPI [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server, runs on AKS, and uses a tiered memory system (short-term, long-term, facts) with Azure AI Search, Cosmos DB, Azure Storage and (optionally) Microsoft Fabric / OneLake.
 
-**Core Principles:**
+The repo also includes utility scripts for creating the Azure AI Search index, ingesting PDF and task-instruction content with embeddings, querying the deployed model, and uploading ontology JSON files to Storage or OneLake.
 
-- **Azure as Enterprise Control Plane** - Centralized governance with single or multi-cloud execution capability
-- **Specification-Driven Development** - SpecKit methodology ensures structured analysis, design, testing, fine tuning and evaluations
-- **API-First Agent Architecture** - All agent operations flow through Azure API Management with Model Context Protocol (MCP) defining capabilities
-- **Identity-First Security** - Every agent receives a Microsoft Entra ID Agent identity with least-privilege role based authorization control (RBAC)
-- **Continuous Evaluation & Improvement** - Agent Lightning enables fine-tuning through reinforcement learning
+## Repository layout
 
-The following two animations show the system architecture at runtime and buildtime.
+```text
+azure.yaml                       # azd service definition (deploys src/ to AKS)
+requirements.txt                 # Top-level Python deps for local scripts
+sample.env                       # Template environment variables
+infra/
+  main.bicep                     # Subscription-scoped deployment entry point
+  main.parameters.json
+  abbreviations.json
+  bicepconfig.json
+  core/
+    ai/foundry.bicep             # Azure AI Foundry account + chat / embedding / fine-tune deployments
+    identity/
+      agentIdentity.bicep        # Entra Agent Identity (preview)
+      agentIdentityBlueprint.bicep
+      aksFederatedCredential.bicep
+      userAssignedIdentity.bicep
+    storage/storage-account.bicep
+  hooks/
+    postprovision.ps1            # Wires AKS, ACR, Foundry, Cosmos, Search, Fabric env values
+    postprovision.sh
+src/
+  next_best_action_agent.py      # FastAPI MCP server (Microsoft Agent Framework)
+  create.py                      # Create / configure AI Search index (vector + semantic)
+  ingest.py                      # Chunk + embed PDFs into AI Search
+  ingest_task_instructions.py    # Ingest task-instruction JSON into Foundry IQ knowledge base
+  query-simple.py                # Direct chat completion via Azure OpenAI (Entra ID auth)
+  query-options.py               # Hybrid retrieval + chat against AI Search index
+  Dockerfile                     # Python 3.11 slim image for the MCP server
+  host.json
+  local.settings.json
+  upload-ontologies-to-storage.ps1
+  upload-ontologies-to-onelake.ps1
+  memory/
+    base.py                      # Memory provider abstractions
+    cosmos_memory.py             # Short-term memory (Cosmos DB)
+    aisearch_memory.py           # Long-term memory (Azure AI Search)
+    facts_memory.py              # Facts memory (Fabric IQ / OneLake)
+    ontology_data.py             # Domain ontology data generators
+```
 
-### Runtime Architecture
+## Architecture overview
 
-Runtime Architecture - Describes the request flow through API Management to AKS, workload identity, connections to AI Foundry, Cosmos DB, AI Search, Storage, Agent Lightning, and Fabric with observability through Monitor and App Insights.
+- **Compute:** FastAPI MCP server in a Python 3.11 container, deployed to **Azure Kubernetes Service** via `azd`.
+- **Foundry:** Azure AI Foundry account with chat, embedding (`text-embedding-3-large`, 3072-dim), and optional fine-tune model deployments — provisioned by `infra/core/ai/foundry.bicep`.
+- **Memory tiers:**
+  - Short-term — Cosmos DB (`cosmos_memory.py`).
+  - Long-term — Azure AI Search vector + semantic index (`aisearch_memory.py`).
+  - Facts — Microsoft Fabric IQ over OneLake when `FABRIC_ENABLED=true`, otherwise Azure Blob Storage (`facts_memory.py`).
+- **Identity:** User-assigned managed identity plus optional **Entra Agent Identity** (preview) bound to the AKS workload via federated credential.
+- **Optional integrations:** Fabric Data Agents (lakehouse / warehouse / pipelines / semantic models), Agent Lightning fine-tuning, Azure AI Evaluation SDK evaluators, Microsoft Defender for Cloud, Microsoft Purview, Azure Managed Grafana, and an approval Logic App for human-in-the-loop governance.
 
-![Runtime](runtime.svg)
+## Prerequisites
 
-### Buildtime Architecture
+- Python 3.11+
+- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) and [Azure Developer CLI (`azd`)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd)
+- Docker Desktop and `kubectl`
+- Azure subscription with quota for the Foundry models in your chosen region
+- For Foundry IQ ingestion: a Foundry project endpoint and assignment of the **Cognitive Services User** role on the project
 
-Buildtime Architecture - Describes the developer workflow with VS Code, GitHub Copilot, SpecKit methodology, Python ecosystem, GitHub Actions CI/CD with parallel App Build and Infra Build tracks, deployment to Azure with human-in-the-loop approvals.
+## Configuration
 
-![Buildtime](buildtime.svg)
+Copy `sample.env` to `.env` and fill in values. Key variables used by the scripts in `src/`:
 
-For detailed architecture diagrams and component specifications, see [docs/AGENTS_ARCHITECTURE.md](docs/AGENTS_ARCHITECTURE.md).
+| Variable | Used by | Purpose |
+| --- | --- | --- |
+| `AZURE_AISEARCH_ENDPOINT`, `AZURE_AISEARCH_KEY`, `AZURE_AISEARCH_ADMIN_KEY` | `create.py`, `ingest.py`, `query-options.py` | Azure AI Search connection |
+| `AZURE_AISEARCH_INDEX`, `AZURE_AISEARCH_CREATE_INDEX` | `create.py`, `ingest.py` | Target / new index name |
+| `AZURE_EMBEDDING_DIMENSIONS` | `create.py` | Vector field dimensions |
+| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_KEY`, `AZURE_OPENAI_API_VERSION` | All scripts | Azure OpenAI / Foundry endpoint |
+| `MODEL_CHAT_DEPLOYMENT_NAME`, `MODEL_EMBEDDINGS_DEPLOYMENT_NAME` | `ingest.py`, `query-simple.py` | Model deployment names |
+| `AZURE_OPENAI_CHAT_DEPLOYMENT_NAME`, `AZURE_OPENAI_EMBEDDING_DEPLOYMENT_NAME` | `query-options.py` | Model deployment names |
+| `AZURE_TENANT_ID`, `SYSTEM_MESSAGE` | `query-simple.py` | Interactive Entra ID auth + system prompt |
+| `AZURE_STORAGE_ACCOUNT`, `AZURE_STORAGE_ACCOUNT_KEY`, `AZURE_STORAGE_CONTAINER` | Ingestion / ontology upload | Blob storage for source docs and ontologies |
+| `PUBLIC_URL`, `BLOB_NAME`, `DOCUMENT_NAME`, `PAGE_NUM` | `ingest.py` | Source document metadata |
+| `FOUNDRY_PROJECT_ENDPOINT`, `EMBEDDING_MODEL_DEPLOYMENT_NAME`, `KNOWLEDGE_BASE_NAME`, `KNOWLEDGE_SOURCE_NAME` | `ingest_task_instructions.py` | Foundry IQ knowledge base ingestion |
 
----
+## Deploy infrastructure with azd
 
-## Agent Specifications (SpecKit)
-
-This project follows the [SpecKit Methodology](https://speckit.dev) for agent governance. Specifications are stored in `.speckit/` and define:
-
-- **Constitution** - Core principles, standards, and governance framework
-- **Agent Specifications** - Use case analysis, design, implementation, testing, fine-tuning, and evaluation for each agent
-
-### Governance Model
-
-| Agent Type                     | Description                                  |
-| ------------------------------ | -------------------------------------------- |
-| **Single Agent**               | One agent with multiple tools                |
-| **Multi-Agent Orchestrated**   | Multiple specialized agents working together |
-| **Multi-Agent with Approvals** | Orchestrated agents with human oversight     |
-
-### Autonomy Levels
-
-| Level               | Description                            |
-| ------------------- | -------------------------------------- |
-| **Full Autonomous** | Agent operates without human approval  |
-| **Semi Autonomous** | Human approval for specific conditions |
-| **Not Autonomous**  | Every action requires approval         |
-
----
-
-## Deployment
-
-### Prerequisites
-
-#### Development Tools
-
-- [Python 3.11+](https://www.python.org/downloads/)
-- [pip](https://pip.pypa.io/en/stable/installation/)
-- [uv](https://docs.astral.sh/uv/getting-started/installation/)
-- [VS Code](https://code.visualstudio.com/download)
-- [GitHub Copilot](https://github.com/features/copilot) with premium coding models (GPT-5.2-Codex, Claude 4.5 Opus, Sonnet)
-
-#### Azure & Container Tools
-
-- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli)
-- [Azure Developer CLI](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd)
-- [kubectl](https://kubernetes.io/docs/tasks/tools/) (with [port-forward](https://kubernetes.io/docs/reference/kubectl/generated/kubectl_port-forward/) capability)
-- [Docker Desktop](https://docs.docker.com/desktop/)
-
-#### Azure Access Requirements
-
-- Azure Subscription with Owner privileges (recommended)
-- Quota for compute used in AKS node pool VMs
-- Quota for language and embedding models in [Azure AI Foundry](https://learn.microsoft.com/azure/ai-foundry)
-- Ability to configure [Agents 365](https://learn.microsoft.com/microsoft-365-copilot/extensibility/) integration
-- Access to [Microsoft Fabric Workspace](https://learn.microsoft.com/fabric/) and [Fabric IQ](https://learn.microsoft.com/fabric/get-started/fabric-iq)
-
-### Quick Start
-
-```bash
+```powershell
 azd auth login
 azd up
 ```
 
-The `azd up` command deploys all infrastructure and automatically configures:
+`azd up` provisions resources from `infra/main.bicep` and runs `infra/hooks/postprovision.ps1`, which exports environment values (AKS, ACR, Foundry, Cosmos, AI Search, Fabric/OneLake) for subsequent steps and the container deployment.
 
-- AKS cluster with Container Registry
-- API Management with OAuth endpoints
-- MCP server deployment with workload identity
-- LoadBalancer service connected to APIM backend
-
-### Two-Phase Deployment (with Agent Identity)
-
-For deployments requiring Entra Agent Identity:
+For a two-phase deploy that adds the **Entra Agent Identity** (preview):
 
 ```powershell
-# Phase 1: Core Infrastructure
-azd auth login
 azd env set AZURE_AGENT_IDENTITY_ENABLED false
 azd up --no-prompt
 
-# Phase 2: Enable Agent Identity
 azd env set AZURE_AGENT_IDENTITY_ENABLED true
 azd provision --no-prompt
 ```
 
----
+## Local development
 
-## Verification
+Install dependencies and run the helper scripts directly:
 
-```bash
-# Verify pods
-kubectl get pods -n mcp-agents
-
-# Verify LoadBalancer
-kubectl get svc -n mcp-agents mcp-agents-loadbalancer
-
-# Run integration tests
-python tests/test_apim_mcp_connection.py --use-az-token
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+pip install -r src/requirements.txt
 ```
 
----
+Common workflows:
 
-## Documentation
+```powershell
+# 1. Create or update the AI Search index
+python src/create.py
 
-| Document                                                                              | Description                                      |
-| ------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| [AGENTS_ARCHITECTURE.md](docs/AGENTS_ARCHITECTURE.md)                                 | System architecture and component diagrams       |
-| [AGENTS_APPROVALS.md](docs/AGENTS_APPROVALS.md)                                       | Agent 365 approvals and human-in-the-loop (HITL) |
-| [AGENTS_DEPLOYMENT_NOTES.md](docs/AGENTS_DEPLOYMENT_NOTES.md)                         | Detailed deployment notes                        |
-| [AGENTS_IDENTITY_DESIGN.md](docs/AGENTS_IDENTITY_DESIGN.md)                           | Identity architecture design                     |
-| [AGENTS_AGENT_LIGHTNING_DESIGN.md](docs/AGENTS_AGENT_LIGHTNING_DESIGN.md)             | Fine-tuning and RL documentation                 |
-| [AGENTS_AGENT_LIGHTNING_TEST_RESULTS.md](docs/AGENTS_AGENT_LIGHTNING_TEST_RESULTS.md) | Lightning test results                           |
-| [AGENTS_EVALUATIONS.md](docs/AGENTS_EVALUATIONS.md)                                   | Agent evaluation framework                       |
-| [AGENTS_TEST_RESULTS.md](docs/AGENTS_TEST_RESULTS.md)                                 | Integration test results                         |
-| [DEFENDER_FOR_CLOUD_TESTING.md](docs/DEFENDER_FOR_CLOUD_TESTING.md)                   | Defender for Cloud deployment and testing guide  |
-| [SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)                                         | Security review: private networking and identity |
-| [PURVIEW_INTEGRATION.md](docs/PURVIEW_INTEGRATION.md)                                 | Purview data governance and compliance guide     |
+# 2. Ingest a PDF into the index (path set in src/ingest.py)
+python src/ingest.py
 
----
+# 3. Ingest task instructions into a Foundry IQ knowledge base
+python src/ingest_task_instructions.py
+
+# 4. Quick chat completion check (Entra ID interactive auth)
+python src/query-simple.py
+
+# 5. Hybrid retrieval + chat against the index
+python src/query-options.py
+```
+
+## Run the MCP agent locally
+
+```powershell
+cd src
+docker build -t next-best-action-agent .
+docker run --rm -p 8000:8000 --env-file ..\.env next-best-action-agent
+```
+
+The server exposes MCP over HTTP/SSE on port `8000` and serves `/health` for the container health check defined in [src/Dockerfile](src/Dockerfile).
+
+## Upload ontologies
+
+When Fabric is disabled, the facts memory provider reads ontology JSON from Blob Storage:
+
+```powershell
+./src/upload-ontologies-to-storage.ps1
+```
+
+When Fabric is enabled, upload to OneLake instead:
+
+```powershell
+./src/upload-ontologies-to-onelake.ps1 -WorkspaceId <guid> -LakehouseName <name>
+```
 
 ## References
 
-### Azure Services
-
 - [Azure AI Foundry](https://learn.microsoft.com/azure/ai-foundry)
-- [Azure AI Search](https://learn.microsoft.com/azure/search/)
-- [Azure API Management](https://learn.microsoft.com/azure/api-management/)
-- [Azure Bicep](https://learn.microsoft.com/azure/azure-resource-manager/bicep/)
-- [Azure CLI](https://learn.microsoft.com/cli/azure/)
-- [Azure Container Registry](https://learn.microsoft.com/azure/container-registry/)
-- [Azure Cosmos DB](https://learn.microsoft.com/azure/cosmos-db/)
-- [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/)
-- [Azure Kubernetes Service (AKS)](https://learn.microsoft.com/azure/aks/)
-- [Azure Managed Grafana](https://learn.microsoft.com/azure/managed-grafana/)
-- [Azure Storage](https://learn.microsoft.com/azure/storage/)
-- [Fabric Data Agents](https://learn.microsoft.com/fabric/data-science/concept-data-agent)
 - [Foundry IQ](https://learn.microsoft.com/azure/ai-services/agents/concepts/foundry-iq)
-- [Microsoft Fabric](https://learn.microsoft.com/fabric/)
-- [Microsoft Fabric IQ](https://learn.microsoft.com/fabric/get-started/fabric-iq)
-- [Microsoft Purview](https://learn.microsoft.com/purview/)
-
-### Identity & Security
-
-- [Microsoft Entra ID](https://learn.microsoft.com/entra/identity/)
-- [Microsoft Entra Agent Identity](https://learn.microsoft.com/entra/workload-id/)
-- [Workload Identity Federation](https://learn.microsoft.com/azure/aks/workload-identity-overview)
-- [Microsoft Defender for Cloud](https://learn.microsoft.com/azure/defender-for-cloud/)
-- [Microsoft Purview](https://learn.microsoft.com/azure/purview/)
-- [Microsoft Purview Data Catalog](https://learn.microsoft.com/azure/purview/catalog-introduction)
-- [Microsoft Purview Data Lineage](https://learn.microsoft.com/azure/purview/concept-data-lineage)
-
-### Agent Frameworks & Tools
-
-- [Agent Lightning](docs/AGENTS_AGENT_LIGHTNING_DESIGN.md) - Fine-tuning and reinforcement learning
-- [Agents 365](https://learn.microsoft.com/microsoft-365-copilot/extensibility/) - Human-in-the-Loop integration
-- [MCP Inspector](https://github.com/modelcontextprotocol/inspector)
+- [Azure AI Search](https://learn.microsoft.com/azure/search/)
+- [Azure Cosmos DB](https://learn.microsoft.com/azure/cosmos-db/)
+- [Microsoft Fabric / OneLake](https://learn.microsoft.com/fabric/onelake/)
 - [Microsoft Agent Framework](https://learn.microsoft.com/azure/ai-services/agents/)
 - [Model Context Protocol](https://modelcontextprotocol.io)
-- [SpecKit Methodology](https://speckit.dev)
-
-### Python Frameworks
-
-- [aiohttp](https://docs.aiohttp.org/)
-- [Azure Identity SDK](https://learn.microsoft.com/python/api/azure-identity/)
-- [pip](https://pip.pypa.io/)
-- [Azure AI Evaluation SDK](https://learn.microsoft.com/azure/ai-studio/how-to/develop/evaluate-sdk)
-- [Azure Cosmos SDK](https://learn.microsoft.com/python/api/azure-cosmos/)
-- [Azure Search Documents SDK](https://learn.microsoft.com/python/api/azure-search-documents/)
-- [Azure Storage Blob SDK](https://learn.microsoft.com/python/api/azure-storage-blob/)
-- [FastAPI](https://fastapi.tiangolo.com/)
-- [NumPy](https://numpy.org/)
-- [Pydantic](https://docs.pydantic.dev/)
-- [Python](https://www.python.org/)
-- [python-dotenv](https://pypi.org/project/python-dotenv/)
-- [Uvicorn](https://www.uvicorn.org/)
-
-### DevOps Tools
-
-- [Docker Desktop](https://docs.docker.com/desktop/)
-- [GitHub Copilot](https://github.com/features/copilot)
-- [kubectl](https://kubernetes.io/docs/reference/kubectl/)
-- [uv](https://docs.astral.sh/uv/)
-- [VS Code](https://code.visualstudio.com/)
+- [Microsoft Entra Agent Identity (preview)](https://learn.microsoft.com/entra/workload-id/)
+- [Azure Developer CLI](https://learn.microsoft.com/azure/developer/azure-developer-cli/)
