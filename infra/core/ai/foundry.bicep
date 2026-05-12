@@ -52,6 +52,15 @@ param enablePrivateEndpoint bool = false
 @description('Public network access setting')
 param publicNetworkAccess string = 'Enabled'
 
+@description('Optional: Azure AI Search resource id to connect to the Foundry project as a knowledge source. Leave empty to skip.')
+param searchServiceResourceId string = ''
+
+@description('Optional: Azure AI Search endpoint (https://<name>.search.windows.net) used when searchServiceResourceId is set.')
+param searchServiceEndpoint string = ''
+
+@description('Optional: Azure AI Search connection display name at the Foundry project level.')
+param searchConnectionName string = 'aisearch'
+
 // Create Bing Grounding resource
 resource bingGrounding 'Microsoft.Bing/accounts@2020-06-10' = {
   name: bingName
@@ -209,14 +218,37 @@ resource bingConnection 'Microsoft.CognitiveServices/accounts/projects/connectio
   }
 }
 
+// Optional Azure AI Search connection at project level (Foundry IQ knowledge source #1).
+// Uses Microsoft Entra ID auth (AAD passthrough) — works because the search service has local auth disabled.
+resource searchConnection 'Microsoft.CognitiveServices/accounts/projects/connections@2025-06-01' = if (!empty(searchServiceResourceId) && !empty(searchServiceEndpoint)) {
+  parent: defaultProject
+  name: searchConnectionName
+  properties: {
+    authType: 'AAD'
+    category: 'CognitiveSearch'
+    target: searchServiceEndpoint
+    isSharedToAll: false
+    sharedUserList: []
+    peRequirement: 'NotRequired'
+    peStatus: 'NotApplicable'
+    metadata: {
+      type: 'azure_ai_search'
+      ApiType: 'Azure'
+      ResourceId: searchServiceResourceId
+    }
+  }
+}
+
 output foundryAccountId string = foundryAccount.id
 output foundryAccountName string = foundryAccount.name
 output foundryEndpoint string = foundryAccount.properties.endpoint
 output projectId string = defaultProject.id
+output projectName string = defaultProject.name
 output projectEndpoint string = 'https://${foundryName}.services.ai.azure.com/api/projects/proj-default'
 output bingConnectionId string = bingConnection.id
 output bingConnectionName string = bingConnection.name
 output bingResourceId string = bingGrounding.id
+output searchConnectionName string = (!empty(searchServiceResourceId) && !empty(searchServiceEndpoint)) ? searchConnection.name : ''
 output modelDeploymentName string = modelDeployment.name
 output fineTuneModelDeploymentName string = fineTuneModelDeployment.name
 output embeddingModelDeploymentName string = embeddingModelDeployment.name

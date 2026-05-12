@@ -188,3 +188,6 @@ mcp_tokens.json
 .venv
 ./tests/mcp_test.env
 ./tests/mcp_test_config.json
+evals
+inputs
+outputs
